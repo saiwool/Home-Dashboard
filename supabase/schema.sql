@@ -338,15 +338,32 @@ alter table public.profiles add column if not exists avatar_url text;
 -- Shopping list
 -- Shared by every signed-in household member. Either person can check off,
 -- edit, and clear items, including ones the other person added.
+-- category is the grocery aisle. store stays the shop (Grocery, Costco, and so on).
 create table if not exists public.shopping_items (
   id uuid default gen_random_uuid() primary key,
   created_by uuid references auth.users(id) on delete cascade not null,
   name text not null,
   quantity text,
   store text,
+  category text not null default 'Other',
   checked boolean not null default false,
   checked_at timestamptz,
-  created_at timestamptz default now()
+  created_at timestamptz default now(),
+  constraint shopping_items_category_check check (category in (
+    'Produce',
+    'Bakery & Bread',
+    'Meat & Seafood',
+    'Dairy & Eggs',
+    'Frozen',
+    'Pantry',
+    'Snacks',
+    'Beverages',
+    'Baby',
+    'Personal Care & Health',
+    'Household & Cleaning',
+    'Pet',
+    'Other'
+  ))
 );
 
 alter table public.shopping_items enable row level security;
