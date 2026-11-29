@@ -34,6 +34,7 @@ Migrations Zac runs by hand, in order, if they are not already applied:
 1. `supabase/migrations/20261117_new_tabs.sql` — shopping, meals, maintenance, projects, date nights
 2. `supabase/migrations/20261118_account_preferences.sql` — profile name columns, profile insert/update policies, and per-user preferences
 3. `supabase/migrations/20261120_google_calendar.sql` — per-person Google connections, calendar choices, and event link columns. `20261118_google_calendar.sql` was never applied and is not in this repo. Do not run that old file
+4. `supabase/migrations/20261129_shopping_categories.sql` — grocery aisle on each shopping item. Run this after the shopping table from step 1 exists
 
 Account migration:
 
@@ -65,6 +66,20 @@ Zac runs it by hand:
 7. Do not add `google_connections` to realtime. It holds encrypted tokens.
 8. Refresh Calendar. Until this SQL has been run, Google shows a setup message and household events still load.
 
+Shopping aisle migration:
+
+`supabase/migrations/20261129_shopping_categories.sql`
+
+Zac runs it by hand, after the shopping table from `20261117_new_tabs.sql` already exists:
+
+1. Open the Supabase project that backs the Vercel app.
+2. Go to SQL Editor and start a new query.
+3. Paste the entire file `supabase/migrations/20261129_shopping_categories.sql`.
+4. Run it once. It is safe to run again. A second run does not change an aisle you already fixed.
+5. Confirm `shopping_items` has `category`, the default is `Other`, and the check is `shopping_items_category_check`.
+6. Confirm an existing row named `Milk` or `Eggs` moved to `Dairy & Eggs` when it did not already have an aisle. Other existing names that the list does not recognize stay `Other`.
+7. Refresh Shopping. Until this SQL has been run, the list still adds, checks, and clears items, and the page says the aisle update has not been run.
+
 Current migration for the household tabs:
 
 `supabase/migrations/20261117_new_tabs.sql`
@@ -90,7 +105,7 @@ Zac runs it by hand:
 | `agreements` | Agreements | Proposals the other person responds to |
 | `cleaning_tasks` | Cleaning | Recurring. Delete is limited to the creator |
 | `inbox_messages` | Inbox widget | Short notes between the two of you |
-| `shopping_items` | Shopping | Realtime. Optional quantity and store/category |
+| `shopping_items` | Shopping | Realtime. Optional quantity and store. `category` is the grocery aisle (Produce through Pet, or Other), not the store |
 | `meals` | Meals | One row per date and slot. Ingredients are jsonb |
 | `maintenance_tasks` | Maintenance | Separate from cleaning. `next_due` is stored |
 | `house_projects` | Projects | Backlog, not a today list |
@@ -106,8 +121,8 @@ New tables enable RLS. Any signed-in user can select, update, and delete. Insert
 | --- | --- | --- |
 | Overview | `/dashboard` | Greeting, week events, month net, cleaning overdue, proposals. Also tonight's dinner, unchecked shopping count, and maintenance that is overdue or due within 14 days. Opening Overview syncs Google unless that already happened in the last minute, then labels upcoming events with their calendar color |
 | Calendar | `/dashboard/calendar` | Google Calendar-style month, week, day, and schedule views. Defaults to month and remembers the last view on this browser. Home-only events still work with no Google setup. After a person connects, they choose calendars and events sync both ways |
-| Meals | `/dashboard/meals` | Monday–Sunday. Dinner is always shown. Breakfast and lunch are optional. A meal can send its ingredients to the shopping list |
-| Shopping | `/dashboard/shopping` | Shared list with Realtime, check off, edit, clear checked |
+| Meals | `/dashboard/meals` | Monday–Sunday. Dinner is always shown. Breakfast and lunch are optional. A meal can send its ingredients to the shopping list. Those ingredients get an aisle, and an unchecked item with the same name is not added again |
+| Shopping | `/dashboard/shopping` | Shared list with Realtime, check off, edit, clear checked. Add one item, or paste and dictate many. Unchecked items are grouped by aisle in store-walk order. The aisle can be changed on the preview and on each item |
 | Date nights | `/dashboard/date-nights` | Ideas with category and cost. Pick one at random. Mark done with a date |
 | Budget | `/dashboard/budget` | Manual. Leave this alone until the finance work below is explicitly started |
 | Cleaning | `/dashboard/cleaning` | Recurring chores |

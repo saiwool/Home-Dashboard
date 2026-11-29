@@ -5,7 +5,8 @@ import Link from 'next/link'
 import { createClient } from '@/lib/supabase/client'
 import { useTimezone } from '@/app/hooks/useTimezone'
 import { addDays, getTodayStr, startOfWeek } from '@/lib/dateUtils'
-import { isMissingRelation } from '@/lib/dbErrors'
+import { isMissingColumn, isMissingRelation } from '@/lib/dbErrors'
+import { categorizeGrocery, partitionNewGroceryItems } from '@/lib/groceryCategories'
 import { LoadingSpinner, MissingTableNotice, QueryError } from '@/app/components/QueryState'
 
 const supabase = createClient()
@@ -191,14 +192,38 @@ export default function MealsPage() {
     }
     setAddingId(meal.id)
     setNotice(null)
-    const rows = ingredients.map((ingredient) => ({
+    let rows = ingredients.map((ingredient) => ({
       created_by: user.id,
       name: ingredient.name,
       quantity: ingredient.quantity || null,
       store: ingredient.store || null,
       checked: false,
+      category: categorizeGrocery(ingredient.name),
     }))
-    const { error } = await supabase.from('shopping_items').insert(rows)
+    const { data: existing, error: existingError } = await supabase
+      .from('shopping_items')
+      .select('name, checked')
+      .eq('checked', false)
+    let skipped = 0
+    if (!existingError) {
+      const split = partitionNewGroceryItems(rows, existing || [])
+      rows = split.fresh
+      skipped = split.skipped.length
+      if (!rows.length) {
+        setNotice({ tone: 'info', text: 'Those ingredients are already on the shopping list.' })
+        setAddingId(null)
+        return
+      }
+    }
+    let { error } = await supabase.from('shopping_items').insert(rows)
+    if (error && isMissingColumn(error)) {
+      const legacy = rows.map((row) => {
+        const copy = { ...row }
+        delete copy.category
+        return copy
+      })
+      error = (await supabase.from('shopping_items').insert(legacy)).error
+    }
     if (error) {
       setNotice({
         tone: 'error',
@@ -208,9 +233,10 @@ export default function MealsPage() {
       })
     } else {
       const count = rows.length
+      const already = skipped ? ` ${skipped} already on the list.` : ''
       setNotice({
         tone: 'info',
-        text: `Added ${count} ingredient${count === 1 ? '' : 's'} to the shopping list.`,
+        text: `Added ${count} ingredient${count === 1 ? '' : 's'} to the shopping list.${already}`,
       })
     }
     setAddingId(null)
