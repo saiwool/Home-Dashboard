@@ -1,7 +1,9 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { createClient } from '@/lib/supabase/client'
+import { INBOX_MIGRATION, isMissingRelation, noteWriteError } from '@/lib/dbErrors'
+import { MissingTableNotice } from '@/app/components/QueryState'
 
 const supabase = createClient()
 const EMOJIS = ['💌', '🌸', '🎉', '🌟', '❤️', '🏠', '✨', '🍕', '😊', '🎈']
@@ -27,7 +29,16 @@ export default function InboxWidget() {
   const [loading, setLoading] = useState(false)
   const [poofing, setPoofing] = useState(new Set())
   const [saving, setSaving] = useState(false)
+  const [sendError, setSendError] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [sentNotice, setSentNotice] = useState('')
+  const [loadError, setLoadError] = useState(null)
   const [form, setForm] = useState({ to_user_id: '', emoji: '💌', body: '' })
+  const openRef = useRef(false)
+
+  useEffect(() => {
+    openRef.current = open
+  }, [open])
 
   useEffect(() => {
     async function init() {
@@ -39,7 +50,7 @@ export default function InboxWidget() {
       await supabase.from('profiles')
         .upsert({ id: user.id, display_name: user.email?.split('@')[0] }, { onConflict: 'id', ignoreDuplicates: true })
 
-      const [{ data: profileData }, { count }] = await Promise.all([
+      const [{ data: profileData }, countResult] = await Promise.all([
         supabase.from('profiles').select('id, display_name, first_name'),
         supabase.from('inbox_messages')
           .select('*', { count: 'exact', head: true })
@@ -47,10 +58,64 @@ export default function InboxWidget() {
           .is('archived_at', null),
       ])
       setProfiles(profileData || [])
-      setUnreadCount(count || 0)
+      if (countResult.error) {
+        setLoadError(countResult.error)
+        setUnreadCount(0)
+      } else {
+        setLoadError(null)
+        setUnreadCount(countResult.count || 0)
+      }
     }
     init()
   }, [])
+
+  useEffect(() => {
+    if (!currentUserId) return
+    let cancelled = false
+
+    async function refresh() {
+      if (openRef.current) {
+        const { data, error } = await supabase
+          .from('inbox_messages')
+          .select('*')
+          .eq('to_user_id', currentUserId)
+          .is('archived_at', null)
+          .order('created_at', { ascending: false })
+        if (cancelled) return
+        if (error) {
+          setLoadError(error)
+          setMessages([])
+          setUnreadCount(0)
+        } else {
+          setLoadError(null)
+          setMessages(data || [])
+          setUnreadCount(data?.length || 0)
+        }
+        setLoading(false)
+        return
+      }
+
+      const { count, error } = await supabase
+        .from('inbox_messages')
+        .select('*', { count: 'exact', head: true })
+        .eq('to_user_id', currentUserId)
+        .is('archived_at', null)
+      if (cancelled || error) return
+      setUnreadCount(count || 0)
+    }
+
+    const channel = supabase
+      .channel('inbox-widget')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'inbox_messages' }, () => {
+        refresh()
+      })
+      .subscribe()
+
+    return () => {
+      cancelled = true
+      supabase.removeChannel(channel)
+    }
+  }, [currentUserId])
 
   useEffect(() => {
     if (!open || !currentUserId) return
@@ -61,10 +126,17 @@ export default function InboxWidget() {
       .eq('to_user_id', currentUserId)
       .is('archived_at', null)
       .order('created_at', { ascending: false })
-      .then(({ data }) => {
+      .then(({ data, error }) => {
         if (cancelled) return
-        setMessages(data || [])
-        setUnreadCount(data?.length || 0)
+        if (error) {
+          setLoadError(error)
+          setMessages([])
+          setUnreadCount(0)
+        } else {
+          setLoadError(null)
+          setMessages(data || [])
+          setUnreadCount(data?.length || 0)
+        }
         setLoading(false)
       })
     return () => {
@@ -75,32 +147,52 @@ export default function InboxWidget() {
   function handlePoof(msgId) {
     setPoofing((prev) => new Set([...prev, msgId]))
     setTimeout(async () => {
-      await supabase.from('inbox_messages')
+      const { data, error } = await supabase.from('inbox_messages')
         .update({ archived_at: new Date().toISOString() })
         .eq('id', msgId)
+        .select()
+      setPoofing((prev) => { const n = new Set(prev); n.delete(msgId); return n })
+      if (error || !data?.length) {
+        setActionError(noteWriteError(error, 'cleared'))
+        return
+      }
+      setActionError('')
       setMessages((prev) => {
         const next = prev.filter((m) => m.id !== msgId)
         setUnreadCount(next.length)
         return next
       })
-      setPoofing((prev) => { const n = new Set(prev); n.delete(msgId); return n })
     }, 460)
   }
 
   async function handleSend(e) {
     e.preventDefault()
-    if (!currentUserId || !form.to_user_id) return
+    if (!currentUserId || !form.to_user_id || saving) return
+    const body = form.body.trim()
+    if (!body) {
+      setSendError('Write a message before sending.')
+      return
+    }
+    const recipientName = getName(form.to_user_id)
     setSaving(true)
-    await supabase.from('inbox_messages').insert({
+    setSendError('')
+    const { data, error } = await supabase.from('inbox_messages').insert({
       from_user_id: currentUserId,
       to_user_id: form.to_user_id,
       emoji: form.emoji,
       subject: 'Note',
-      body: form.body,
-    })
-    setForm({ to_user_id: '', emoji: '💌', body: '' })
-    setComposing(false)
+      body,
+    }).select()
     setSaving(false)
+    if (error || !data?.length) {
+      setSendError(noteWriteError(error))
+      if (isMissingRelation(error)) setLoadError(error)
+      return
+    }
+    setLoadError(null)
+    setForm({ to_user_id: '', emoji: '💌', body: '' })
+    setSentNotice(`Sent to ${recipientName}.`)
+    setComposing(false)
   }
 
   const otherProfiles = profiles.filter((p) => p.id !== currentUserId)
@@ -159,7 +251,11 @@ export default function InboxWidget() {
               <div className="flex items-center gap-2">
                 {!composing && (
                   <button
-                    onClick={() => setComposing(true)}
+                    onClick={() => {
+                      setComposing(true)
+                      setSendError('')
+                      setSentNotice('')
+                    }}
                     className="px-3 py-1.5 bg-[#007AFF] text-white text-[12.5px] font-semibold rounded-lg transition-colors hover:bg-[#0066DD]"
                   >
                     Write
@@ -178,6 +274,12 @@ export default function InboxWidget() {
 
             {/* Body */}
             <div className="overflow-y-auto" style={{ maxHeight: '58vh' }}>
+              {!composing && sentNotice && (
+                <p className="mx-4 mt-4 text-[13px] text-[#1A7A36] bg-[#E8F8ED] px-3 py-2 rounded-lg">{sentNotice}</p>
+              )}
+              {!composing && actionError && (
+                <p className="mx-4 mt-4 text-[13px] text-[#FF3B30] bg-[#FFF0EF] px-3 py-2 rounded-lg">{actionError}</p>
+              )}
               {composing ? (
                 <form onSubmit={handleSend} className="p-5 space-y-4">
                   <div>
@@ -234,6 +336,10 @@ export default function InboxWidget() {
                     />
                   </div>
 
+                  {sendError && (
+                    <p className="text-[13px] text-[#FF3B30] bg-[#FFF0EF] px-3 py-2 rounded-lg">{sendError}</p>
+                  )}
+
                   <button
                     type="submit"
                     disabled={saving || !form.to_user_id}
@@ -246,11 +352,20 @@ export default function InboxWidget() {
                 <div className="flex items-center justify-center py-16">
                   <div className="w-5 h-5 border-2 border-[#007AFF]/30 border-t-[#007AFF] rounded-full animate-spin" />
                 </div>
+              ) : isMissingRelation(loadError) ? (
+                <div className="px-5 py-10">
+                  <MissingTableNotice feature="Notes" migration={INBOX_MIGRATION} compact />
+                </div>
+              ) : loadError ? (
+                <div className="flex flex-col items-center py-16 px-8 text-center">
+                  <p className="text-[15px] font-semibold text-[#1C1C1E] mb-1">Couldn&apos;t load notes</p>
+                  <p className="text-[13px] text-[#AEAEB2]">Close this and open it again.</p>
+                </div>
               ) : messages.length === 0 ? (
                 <div className="flex flex-col items-center py-16 px-8 text-center">
                   <div className="text-[44px] mb-3">💌</div>
                   <p className="text-[15px] font-semibold text-[#1C1C1E] mb-1">No notes yet</p>
-                  <p className="text-[13px] text-[#AEAEB2]">Write a note to your partner and it will appear here.</p>
+                  <p className="text-[13px] text-[#AEAEB2]">Notes sent to you show up here.</p>
                 </div>
               ) : (
                 <div className="p-4 space-y-3">

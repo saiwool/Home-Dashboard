@@ -319,16 +319,47 @@ create table if not exists public.inbox_messages (
 alter table public.inbox_messages enable row level security;
 
 create policy "Users can view their own messages" on public.inbox_messages
-  for select using (auth.uid() = from_user_id or auth.uid() = to_user_id);
+  for select
+  to authenticated
+  using ((select auth.uid()) = from_user_id or (select auth.uid()) = to_user_id);
 
 create policy "Users can send messages" on public.inbox_messages
-  for insert with check (auth.uid() = from_user_id);
+  for insert
+  to authenticated
+  with check ((select auth.uid()) = from_user_id);
 
 create policy "Recipients can archive messages" on public.inbox_messages
-  for update using (auth.uid() = to_user_id);
+  for update
+  to authenticated
+  using ((select auth.uid()) = to_user_id)
+  with check ((select auth.uid()) = to_user_id);
 
 create policy "Senders can delete their messages" on public.inbox_messages
-  for delete using (auth.uid() = from_user_id);
+  for delete
+  to authenticated
+  using ((select auth.uid()) = from_user_id);
+
+grant select, insert, update, delete on table public.inbox_messages to authenticated;
+
+create index if not exists inbox_messages_from_user_id_idx
+  on public.inbox_messages (from_user_id);
+
+create index if not exists inbox_messages_to_user_id_idx
+  on public.inbox_messages (to_user_id);
+
+-- Realtime so a note shows up for the other person without a refresh.
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime')
+     and not exists (
+       select 1 from pg_publication_tables
+       where pubname = 'supabase_realtime'
+         and schemaname = 'public'
+         and tablename = 'inbox_messages'
+     ) then
+    alter publication supabase_realtime add table public.inbox_messages;
+  end if;
+end $$;
 
 -- Safe if the profiles table already existed without these columns.
 alter table public.profiles add column if not exists first_name text;
