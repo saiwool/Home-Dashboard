@@ -35,6 +35,7 @@ Migrations Zac runs by hand, in order, if they are not already applied:
 2. `supabase/migrations/20261118_account_preferences.sql` — profile name columns, profile insert/update policies, and per-user preferences
 3. `supabase/migrations/20261120_google_calendar.sql` — per-person Google connections, calendar choices, and event link columns. `20261118_google_calendar.sql` was never applied and is not in this repo. Do not run that old file
 4. `supabase/migrations/20261129_shopping_categories.sql` — grocery aisle on each shopping item. Run this after the shopping table from step 1 exists
+5. `supabase/migrations/20261203_inbox_messages.sql` — notes table, its four policies, grants, indexes, and realtime. The live database already has the table. Running this file again does not delete notes
 
 Account migration:
 
@@ -80,6 +81,21 @@ Zac runs it by hand, after the shopping table from `20261117_new_tabs.sql` alrea
 6. Confirm an existing row named `Milk` or `Eggs` moved to `Dairy & Eggs` when it did not already have an aisle. Other existing names that the list does not recognize stay `Other`.
 7. Refresh Shopping. Until this SQL has been run, the list still adds, checks, and clears items, and the page says the aisle update has not been run.
 
+Inbox migration:
+
+`supabase/migrations/20261203_inbox_messages.sql`
+
+Zac runs it by hand. The live project already has `inbox_messages` (created directly, with the same columns). This file is safe to run on that database: the table is created only if it is missing, existing notes are not updated or deleted, and the four policies are replaced.
+
+1. Open the Supabase project that backs the Vercel app.
+2. Go to SQL Editor and start a new query.
+3. Paste the entire file `supabase/migrations/20261203_inbox_messages.sql`.
+4. Run it once. It is safe to run again.
+5. Confirm `inbox_messages` exists and RLS is on. Select is for the sender or the recipient. Insert requires `auth.uid() = from_user_id`. Update is the recipient only, and the recipient stays the recipient. Delete is the sender only.
+6. Confirm `authenticated` can select, insert, update, and delete. Confirm indexes `inbox_messages_from_user_id_idx` and `inbox_messages_to_user_id_idx`.
+7. Confirm `inbox_messages` is in the `supabase_realtime` publication. The migration adds it when that publication exists and the table is not already a member.
+8. Refresh the dashboard. A note that fails to save stays on the form with a plain message. A note that saves shows up for the recipient without a manual refresh. The sender sees it under Sent on the Inbox page, and the Overview popup says who it was sent to.
+
 Current migration for the household tabs:
 
 `supabase/migrations/20261117_new_tabs.sql`
@@ -104,7 +120,7 @@ Zac runs it by hand:
 | `budget_items` | Budget | Manual income and expenses |
 | `agreements` | Agreements | Proposals the other person responds to |
 | `cleaning_tasks` | Cleaning | Recurring. Delete is limited to the creator |
-| `inbox_messages` | Inbox widget | Short notes between the two of you |
+| `inbox_messages` | Inbox | Notes between the two of you. Realtime. Sender and recipient can read. Insert requires `from_user_id = auth.uid()`. Only the recipient can archive, and that update cannot change who the note is for. Indexes on `from_user_id` and `to_user_id` |
 | `shopping_items` | Shopping | Realtime. Optional quantity and store. `category` is the grocery aisle (Produce through Pet, or Other), not the store |
 | `meals` | Meals | One row per date and slot. Ingredients are jsonb |
 | `maintenance_tasks` | Maintenance | Separate from cleaning. `next_due` is stored |
@@ -131,7 +147,7 @@ New tables enable RLS. Any signed-in user can select, update, and delete. Insert
 | Agreements | `/dashboard/agreements` | Household proposals |
 | Documents | `/dashboard/documents` | Placeholder |
 | Contacts | `/dashboard/home-contacts` | Placeholder |
-| Inbox | Overview popup, `/dashboard/inbox` | Notes between the two accounts |
+| Inbox | Overview popup, `/dashboard/inbox` | Notes between the two accounts. Overview lists notes addressed to you, and after a successful send it says who it went to. The Inbox page has Inbox and Sent, and switches to Sent after a successful letter. Both update live, the same way the shopping list does. A failed send stays on the form and says so in plain language. Until `20261203_inbox_messages.sql` has been run, Notes says it is not set up yet |
 | Profile | `/dashboard/profile` | Account. Own display name, first and last name, avatar, email (confirmation email via `supabase.auth.updateUser`), password with a confirm field, theme, and default landing tab. The other person's name is listed and is read only. The same Google Calendar card as Calendar is here, for this login only. Sidebar and the mobile header have the same theme control |
 
 Nav lives in `app/components/SidebarNav.js` and `app/components/MobileTabNav.js`.

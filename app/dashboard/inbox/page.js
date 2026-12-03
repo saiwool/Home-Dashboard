@@ -1,15 +1,25 @@
 'use client'
 
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { useTimezone } from '@/app/hooks/useTimezone'
 import { getTodayStr } from '@/lib/dateUtils'
+import { INBOX_MIGRATION, isMissingRelation, noteWriteError } from '@/lib/dbErrors'
+import { MissingTableNotice, QueryError } from '@/app/components/QueryState'
 
 const supabase = createClient()
 
 const PRESET_EMOJIS = ['💌', '🌸', '🎉', '🌟', '❤️', '🏠', '✨', '🍕', '😊', '🎈']
 
 const inputClass = 'w-full px-3.5 py-2.5 bg-[#F9F9FB] rounded-xl border border-[#E5E5EA] text-[14px] text-[#1C1C1E] placeholder-[#AEAEB2] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/20 focus:border-[#007AFF] transition-all'
+
+function messageQuery(userId, which) {
+  const query = supabase.from('inbox_messages').select('*').order('created_at', { ascending: false })
+  if (which === 'inbox') {
+    return query.eq('to_user_id', userId).is('archived_at', null)
+  }
+  return query.eq('from_user_id', userId)
+}
 
 function fmtTimestamp(ts) {
   if (!ts) return ''
@@ -30,6 +40,11 @@ export default function InboxPage() {
   const [user, setUser] = useState(null)
   const [showCompose, setShowCompose] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [sendError, setSendError] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [loadError, setLoadError] = useState(null)
+  const [reloadKey, setReloadKey] = useState(0)
+  const tabRef = useRef(tab)
   const [form, setForm] = useState({
     to_user_id: '',
     emoji: '💌',
@@ -39,57 +54,126 @@ export default function InboxPage() {
   })
 
   useEffect(() => {
+    tabRef.current = tab
+  }, [tab])
+
+  useEffect(() => {
+    let cancelled = false
     async function init() {
-      const { data: { user } } = await supabase.auth.getUser()
-      setUser(user)
+      const { data: { user: signedIn } } = await supabase.auth.getUser()
+      if (cancelled) return
+      setUser(signedIn)
+      if (!signedIn) {
+        setLoading(false)
+        return
+      }
       const { data: profileData } = await supabase
         .from('profiles')
         .select('id, display_name, first_name, avatar_url')
-      setProfiles(profileData || [])
-      await fetchMessages(user)
+      if (!cancelled) setProfiles(profileData || [])
     }
     init()
+    return () => {
+      cancelled = true
+    }
   }, [])
 
-  async function fetchMessages(u) {
-    setLoading(true)
-    const currentUser = u || user
-    const query = tab === 'inbox'
-      ? supabase.from('inbox_messages').select('*').eq('to_user_id', currentUser.id).is('archived_at', null).order('created_at', { ascending: false })
-      : supabase.from('inbox_messages').select('*').eq('from_user_id', currentUser.id).order('created_at', { ascending: false })
-    const { data } = await query
-    setMessages(data || [])
-    setLoading(false)
-  }
+  useEffect(() => {
+    if (!user) return
+    let cancelled = false
+    messageQuery(user.id, tab).then(({ data, error }) => {
+      if (cancelled) return
+      if (error) {
+        setMessages([])
+        setLoadError(error)
+      } else {
+        setMessages(data || [])
+        setLoadError(null)
+      }
+      setLoading(false)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [user, tab, reloadKey])
 
   useEffect(() => {
-    if (user) fetchMessages(user)
-  }, [tab])
+    if (!user) return
+    let cancelled = false
+    const channel = supabase
+      .channel('inbox-page')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'inbox_messages' }, () => {
+        messageQuery(user.id, tabRef.current).then(({ data, error }) => {
+          if (cancelled || error) return
+          setMessages(data || [])
+          setLoadError(null)
+        })
+      })
+      .subscribe()
+    return () => {
+      cancelled = true
+      supabase.removeChannel(channel)
+    }
+  }, [user])
 
   async function handleSend(e) {
     e.preventDefault()
-    if (!user || !form.to_user_id) return
+    if (!user || !form.to_user_id || saving) return
+    const subject = form.subject.trim()
+    const body = form.body.trim()
+    if (!subject || !body) {
+      setSendError('Write a subject and a message before sending.')
+      return
+    }
+    let expiresAt = null
+    if (form.expires_at) {
+      const parsed = new Date(`${form.expires_at}T23:59:59`)
+      if (Number.isNaN(parsed.getTime())) {
+        setSendError('That date does not look right. Pick another one.')
+        return
+      }
+      expiresAt = parsed.toISOString()
+    }
     setSaving(true)
-    await supabase.from('inbox_messages').insert({
+    setSendError('')
+    const { data, error } = await supabase.from('inbox_messages').insert({
       from_user_id: user.id,
       to_user_id: form.to_user_id,
       emoji: form.emoji,
-      subject: form.subject,
-      body: form.body,
-      expires_at: form.expires_at ? new Date(form.expires_at + 'T23:59:59').toISOString() : null,
-    })
+      subject,
+      body,
+      expires_at: expiresAt,
+    }).select()
+    setSaving(false)
+    if (error || !data?.length) {
+      setSendError(noteWriteError(error))
+      if (isMissingRelation(error)) setLoadError(error)
+      return
+    }
+    setLoadError(null)
     setForm({ to_user_id: '', emoji: '💌', subject: '', body: '', expires_at: '' })
     setShowCompose(false)
-    setSaving(false)
-    if (tab === 'sent') fetchMessages(user)
-    else setTab('sent')
+    if (tab === 'sent') {
+      const { data: rows, error: loadErr } = await messageQuery(user.id, 'sent')
+      if (loadErr) setLoadError(loadErr)
+      else setMessages(rows || [])
+    } else {
+      setLoading(true)
+      setTab('sent')
+    }
   }
 
   async function handleArchive(id) {
-    await supabase
+    setActionError('')
+    const { data, error } = await supabase
       .from('inbox_messages')
       .update({ archived_at: new Date().toISOString() })
       .eq('id', id)
+      .select()
+    if (error || !data?.length) {
+      setActionError(noteWriteError(error, 'archived'))
+      return
+    }
     setMessages((prev) => prev.filter((m) => m.id !== id))
   }
 
@@ -102,7 +186,6 @@ export default function InboxPage() {
   }
 
   const otherProfiles = profiles.filter((p) => p.id !== user?.id)
-  const inboxCount = tab === 'inbox' ? messages.length : null
 
   return (
     <div>
@@ -113,7 +196,10 @@ export default function InboxPage() {
           <p className="text-[14px] text-[#AEAEB2] mt-0.5">Letters from your household</p>
         </div>
         <button
-          onClick={() => setShowCompose(!showCompose)}
+          onClick={() => {
+            setShowCompose(!showCompose)
+            setSendError('')
+          }}
           className="flex items-center gap-2 px-4 py-2.5 bg-[#007AFF] hover:bg-[#0066DD] text-white text-[13.5px] font-semibold rounded-xl transition-colors shrink-0"
         >
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.75" className="w-4 h-4">
@@ -207,8 +293,12 @@ export default function InboxPage() {
               />
             </div>
 
+            {sendError && (
+              <p className="text-[13px] text-[#FF3B30] bg-[#FFF0EF] px-3 py-2 rounded-lg">{sendError}</p>
+            )}
+
             <div className="flex justify-end gap-2 pt-1">
-              <button type="button" onClick={() => setShowCompose(false)} className="px-4 py-2 text-[14px] font-medium text-[#6C6C70] hover:bg-[#F2F2F7] rounded-xl transition-colors">
+              <button type="button" onClick={() => { setShowCompose(false); setSendError('') }} className="px-4 py-2 text-[14px] font-medium text-[#6C6C70] hover:bg-[#F2F2F7] rounded-xl transition-colors">
                 Cancel
               </button>
               <button type="submit" disabled={saving || !form.to_user_id} className="px-5 py-2 bg-[#007AFF] hover:bg-[#0066DD] disabled:opacity-50 text-white text-[14px] font-semibold rounded-xl transition-colors">
@@ -224,7 +314,11 @@ export default function InboxPage() {
         {['inbox', 'sent'].map((t) => (
           <button
             key={t}
-            onClick={() => setTab(t)}
+            onClick={() => {
+              if (t === tab) return
+              setLoading(true)
+              setTab(t)
+            }}
             className={`px-4 py-2 text-[13.5px] font-semibold rounded-lg transition-all duration-150 capitalize ${
               tab === t ? 'bg-white text-[#1C1C1E] shadow-sm' : 'text-[#6C6C70]'
             }`}
@@ -239,11 +333,22 @@ export default function InboxPage() {
         ))}
       </div>
 
+      {actionError && (
+        <p className="text-[13px] text-[#FF3B30] bg-[#FFF0EF] px-3 py-2 rounded-lg mb-4">{actionError}</p>
+      )}
+
       {/* Message list */}
       {loading ? (
         <div className="flex items-center justify-center py-20">
           <div className="w-6 h-6 border-2 border-[#007AFF]/30 border-t-[#007AFF] rounded-full animate-spin" />
         </div>
+      ) : isMissingRelation(loadError) ? (
+        <MissingTableNotice feature="Notes" migration={INBOX_MIGRATION} />
+      ) : loadError ? (
+        <QueryError message="Couldn't load notes. Please try again." onRetry={() => {
+          setLoading(true)
+          setReloadKey((key) => key + 1)
+        }} />
       ) : messages.length === 0 ? (
         <div className="bg-white rounded-2xl p-12 card flex flex-col items-center text-center">
           <div className="text-[40px] mb-4">{tab === 'inbox' ? '💌' : '📬'}</div>

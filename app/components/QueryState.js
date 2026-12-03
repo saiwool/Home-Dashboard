@@ -6,8 +6,8 @@ export function LoadingSpinner() {
   )
 }
 
-export function MissingTableNotice({ feature, compact = false }) {
-  const message = `${feature} is not set up yet. In the Supabase SQL Editor, run supabase/migrations/20261117_new_tabs.sql, then refresh.`
+export function MissingTableNotice({ feature, migration = 'supabase/migrations/20261117_new_tabs.sql', compact = false }) {
+  const message = `${feature} is not set up yet. In the Supabase SQL Editor, run ${migration}, then refresh.`
 
   if (compact) {
     return <p className="text-[14px] text-[#AEAEB2] leading-snug">{message}</p>
