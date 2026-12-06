@@ -37,6 +37,7 @@ Migrations Zac runs by hand, in order, if they are not already applied:
 4. `supabase/migrations/20261129_shopping_categories.sql` — grocery aisle on each shopping item. Run this after the shopping table from step 1 exists
 5. `supabase/migrations/20261203_inbox_messages.sql` — notes table, its four policies, grants, indexes, and realtime. The live database already has the table. Running this file again does not delete notes
 6. `supabase/migrations/20261206_agreement_pdfs.sql` — `pdf_path` and `pdf_filename` on `agreements`, the private `agreements` storage bucket, and storage policies. Running this file again does not delete agreements or PDFs
+7. `supabase/migrations/20261206_agreement_terms_history.sql` — append-only `agreement_history`, `pdf_bytes`, and the trigger that records every change. Run this after step 6. Running it again does not delete agreements, files, or history
 
 Account migration:
 
@@ -113,6 +114,22 @@ Zac runs it by hand if it is not already on the live project. It was applied to 
 8. Confirm the author can update their own agreement, and that they still cannot approve or deny it. The partner can still approve or deny.
 9. Refresh Agreements. Until this SQL has been run, agreements already saved still open, and attaching a PDF stays on the form with the name of this file.
 
+Agreement history migration:
+
+`supabase/migrations/20261206_agreement_terms_history.sql`
+
+Run this after the PDF migration. It was applied to the live project on December 6, 2026. Running it again does not delete agreements, files, or history.
+
+1. Open the Supabase project that backs the Vercel app.
+2. Go to SQL Editor and start a new query.
+3. Paste the entire file `supabase/migrations/20261206_agreement_terms_history.sql`.
+4. Run it once. It is safe to run again. A second run does not add a duplicate created row.
+5. Confirm `agreement_history` exists, RLS is on, and signed-in users can only select. There is no update or delete policy.
+6. Confirm each existing agreement has one `created` history row. The title is in `details`. Deleting an agreement later does not delete that history.
+7. Confirm `agreements` has `pdf_bytes`. Replacing a PDF still deletes the previous file. History keeps the old and new file names and sizes.
+8. Confirm editing an approved agreement sets it back to pending. The author still cannot approve their own.
+9. Refresh Agreements. Until this SQL has been run, agreements still open, and the page says change history is not set up yet.
+
 Current migration for the household tabs:
 
 `supabase/migrations/20261117_new_tabs.sql`
@@ -135,7 +152,8 @@ Zac runs it by hand:
 | `user_preferences` | Account | One row per user: `theme` (`light`, `dark`, `system`) and `default_tab`. Select, insert, and update are own-row only. The other person cannot read this row |
 | `calendar_events` | Calendar | Shared events. `origin = dashboard` was created in Home and stays if Google is disconnected. `origin = google` was copied from Google and is removed when nobody still syncs that calendar. A linked row is unique on `(google_calendar_id, google_event_id)`, so With Baby selected by both people is stored once. The browser can insert and update ordinary fields on events that person created, and only when `google_event_id` is null. Google link columns are written by server routes |
 | `budget_items` | Budget | Manual income and expenses |
-| `agreements` | Agreements | Title, short description (`content`), and an optional PDF of the full terms (`pdf_path`, `pdf_filename`) in the private `agreements` bucket. Either person can edit the terms. Only the partner can approve or deny. Delete stays with the author |
+| `agreements` | Agreements | Title, short description (`content`), and an optional current PDF (`pdf_path`, `pdf_filename`, `pdf_bytes`). Either person can edit the terms. Only the partner can approve or deny. Editing an approved agreement sends it back to pending. Delete stays with the author. Replacing a PDF deletes the previous file |
+| `agreement_history` | Agreements | Append-only log written by a trigger: created, edited, pdf added, replaced, or removed, approved, denied, deleted. Signed-in users can read it. They cannot update or delete it. No foreign key, so deleting an agreement keeps the log and the title in `details` |
 | `cleaning_tasks` | Cleaning | Recurring. Delete is limited to the creator |
 | `inbox_messages` | Inbox | Notes between the two of you. Realtime. Sender and recipient can read. Insert requires `from_user_id = auth.uid()`. Only the recipient can archive, and that update cannot change who the note is for. Indexes on `from_user_id` and `to_user_id` |
 | `shopping_items` | Shopping | Realtime. Optional quantity and store. `category` is the grocery aisle (Produce through Pet, or Other), not the store |
@@ -161,7 +179,7 @@ New tables enable RLS. Any signed-in user can select, update, and delete. Insert
 | Cleaning | `/dashboard/cleaning` | Recurring chores |
 | Maintenance | `/dashboard/maintenance` | HVAC, detectors, oil changes, and similar. Frequencies: weekly, monthly, quarterly, semiannual, yearly, or a custom number of days. Marking done sets last done to today and recalculates next due. Optional assignee and notes. Overdue rows are highlighted |
 | Projects | `/dashboard/projects` | Status idea / planned / in progress / done, plus priority, optional target date, and notes |
-| Agreements | `/dashboard/agreements` | Cards show the title, short description, and a PDF badge when a file is attached. Opening one shows that text and an inline preview of the full terms. Open full screen and Download use a signed URL. Agreements saved before PDFs still show their text |
+| Agreements | `/dashboard/agreements` | Cards show the title, short description, a PDF badge, and when it last changed. Edited and PDF replaced badges show after a change, until someone approves again. Opening one shows the text, the current PDF, and a history timeline in Central time. Old PDF files are not kept |
 | Documents | `/dashboard/documents` | Placeholder |
 | Contacts | `/dashboard/home-contacts` | Placeholder |
 | Inbox | Overview popup, `/dashboard/inbox` | Notes between the two accounts. Overview lists notes addressed to you, and after a successful send it says who it went to. The Inbox page has Inbox and Sent, and switches to Sent after a successful letter. Both update live, the same way the shopping list does. A failed send stays on the form and says so in plain language. Until `20261203_inbox_messages.sql` has been run, Notes says it is not set up yet |
