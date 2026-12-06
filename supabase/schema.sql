@@ -252,15 +252,36 @@ create policy "Users can delete their own budget items" on public.budget_items
   for delete using (auth.uid() = user_id);
 
 -- Agreements
+-- content is the short description. pdf_path is an optional object in the
+-- private agreements storage bucket (the full terms). Both PDF columns are
+-- null together when no file is attached. Existing rows keep their text.
 create table if not exists public.agreements (
   id uuid default gen_random_uuid() primary key,
   created_by uuid references auth.users(id) on delete cascade not null,
   title text not null,
   content text not null,
+  pdf_path text,
+  pdf_filename text,
   status text not null default 'pending' check (status in ('pending', 'approved', 'denied')),
   responded_by uuid references auth.users(id),
   created_at timestamptz default now(),
-  updated_at timestamptz default now()
+  updated_at timestamptz default now(),
+  constraint agreements_pdf_pair_check check (
+    (
+      pdf_path is null
+      and pdf_filename is null
+    )
+    or (
+      pdf_path is not null
+      and pdf_filename is not null
+      and char_length(btrim(pdf_filename)) between 1 and 180
+      and pdf_filename !~ '[[:cntrl:]]'
+      and char_length(pdf_path) between 5 and 240
+      and pdf_path !~ '\.\.'
+      and pdf_path !~ '^/'
+      and pdf_path ~ '^[A-Za-z0-9][A-Za-z0-9._/-]*\.pdf$'
+    )
+  )
 );
 
 alter table public.agreements enable row level security;
@@ -272,10 +293,48 @@ create policy "Users can create agreements" on public.agreements
   for insert with check (auth.uid() = created_by);
 
 create policy "Users can update agreements they did not create" on public.agreements
-  for update using (auth.uid() != created_by);
+  for update
+  to authenticated
+  using ((select auth.uid()) <> created_by)
+  with check ((select auth.uid()) <> created_by);
+
+create policy "Authors can edit their agreement terms" on public.agreements
+  for update
+  to authenticated
+  using ((select auth.uid()) = created_by)
+  with check ((select auth.uid()) = created_by);
 
 create policy "Users can delete their own agreements" on public.agreements
   for delete using (auth.uid() = created_by);
+
+-- The author may edit terms. They cannot approve or deny their own agreement.
+create or replace function public.agreements_guard_update()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if new.id is distinct from old.id or new.created_by is distinct from old.created_by then
+    raise exception 'agreement author cannot be changed';
+  end if;
+
+  if auth.uid() is not null and auth.uid() = old.created_by then
+    if new.status is distinct from old.status or new.responded_by is distinct from old.responded_by then
+      raise exception 'agreement author cannot decide their own proposal';
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+revoke all on function public.agreements_guard_update() from public;
+revoke all on function public.agreements_guard_update() from anon, authenticated;
+
+create trigger agreements_guard_update
+  before update on public.agreements
+  for each row
+  execute function public.agreements_guard_update();
 
 -- Cleaning Tasks
 create table if not exists public.cleaning_tasks (
@@ -551,3 +610,43 @@ create policy "Authenticated users can delete date nights" on public.date_nights
   for delete using (auth.uid() is not null);
 
 create index if not exists date_nights_done_on_idx on public.date_nights (done_on);
+
+-- Private PDFs for agreement terms. Signed URLs are the only way to read them.
+-- Either signed-in person can read, upload, replace, and delete. The bucket
+-- rejects anything that is not a PDF or is larger than 20 MB.
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('agreements', 'agreements', false, 20971520, array['application/pdf'])
+on conflict (id) do update
+set
+  public = false,
+  file_size_limit = excluded.file_size_limit,
+  allowed_mime_types = excluded.allowed_mime_types;
+
+create policy "Household can read agreement pdfs" on storage.objects
+  for select
+  to authenticated
+  using (bucket_id = 'agreements' and (select auth.uid()) is not null);
+
+create policy "Household can upload agreement pdfs" on storage.objects
+  for insert
+  to authenticated
+  with check (
+    bucket_id = 'agreements'
+    and (select auth.uid()) is not null
+    and lower(storage.extension(name)) = 'pdf'
+  );
+
+create policy "Household can replace agreement pdfs" on storage.objects
+  for update
+  to authenticated
+  using (bucket_id = 'agreements' and (select auth.uid()) is not null)
+  with check (
+    bucket_id = 'agreements'
+    and (select auth.uid()) is not null
+    and lower(storage.extension(name)) = 'pdf'
+  );
+
+create policy "Household can delete agreement pdfs" on storage.objects
+  for delete
+  to authenticated
+  using (bucket_id = 'agreements' and (select auth.uid()) is not null);
