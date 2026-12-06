@@ -36,6 +36,7 @@ Migrations Zac runs by hand, in order, if they are not already applied:
 3. `supabase/migrations/20261120_google_calendar.sql` — per-person Google connections, calendar choices, and event link columns. `20261118_google_calendar.sql` was never applied and is not in this repo. Do not run that old file
 4. `supabase/migrations/20261129_shopping_categories.sql` — grocery aisle on each shopping item. Run this after the shopping table from step 1 exists
 5. `supabase/migrations/20261203_inbox_messages.sql` — notes table, its four policies, grants, indexes, and realtime. The live database already has the table. Running this file again does not delete notes
+6. `supabase/migrations/20261206_agreement_pdfs.sql` — `pdf_path` and `pdf_filename` on `agreements`, the private `agreements` storage bucket, and storage policies. Running this file again does not delete agreements or PDFs
 
 Account migration:
 
@@ -96,6 +97,22 @@ Zac runs it by hand. The live project already has `inbox_messages` (created dire
 7. Confirm `inbox_messages` is in the `supabase_realtime` publication. The migration adds it when that publication exists and the table is not already a member.
 8. Refresh the dashboard. A note that fails to save stays on the form with a plain message. A note that saves shows up for the recipient without a manual refresh. The sender sees it under Sent on the Inbox page, and the Overview popup says who it was sent to.
 
+Agreement PDF migration:
+
+`supabase/migrations/20261206_agreement_pdfs.sql`
+
+Zac runs it by hand if it is not already on the live project. It was applied to the live project on December 6, 2026. Running it again does not delete agreements or files.
+
+1. Open the Supabase project that backs the Vercel app.
+2. Go to SQL Editor and start a new query.
+3. Paste the entire file `supabase/migrations/20261206_agreement_pdfs.sql`.
+4. Run it once. It is safe to run again. A second run does not delete agreements or files.
+5. Confirm `agreements` has `pdf_path` and `pdf_filename`. Existing rows keep their text, and both PDF columns are null until a file is attached.
+6. Confirm the private Storage bucket `agreements` exists, is not public, allows only `application/pdf`, and limits files to 20 MB.
+7. Confirm storage policies on `storage.objects` for that bucket: select, insert, update, and delete for `authenticated`. Update has both a using check and a with check, so a PDF can be replaced.
+8. Confirm the author can update their own agreement, and that they still cannot approve or deny it. The partner can still approve or deny.
+9. Refresh Agreements. Until this SQL has been run, agreements already saved still open, and attaching a PDF stays on the form with the name of this file.
+
 Current migration for the household tabs:
 
 `supabase/migrations/20261117_new_tabs.sql`
@@ -118,7 +135,7 @@ Zac runs it by hand:
 | `user_preferences` | Account | One row per user: `theme` (`light`, `dark`, `system`) and `default_tab`. Select, insert, and update are own-row only. The other person cannot read this row |
 | `calendar_events` | Calendar | Shared events. `origin = dashboard` was created in Home and stays if Google is disconnected. `origin = google` was copied from Google and is removed when nobody still syncs that calendar. A linked row is unique on `(google_calendar_id, google_event_id)`, so With Baby selected by both people is stored once. The browser can insert and update ordinary fields on events that person created, and only when `google_event_id` is null. Google link columns are written by server routes |
 | `budget_items` | Budget | Manual income and expenses |
-| `agreements` | Agreements | Proposals the other person responds to |
+| `agreements` | Agreements | Title, short description (`content`), and an optional PDF of the full terms (`pdf_path`, `pdf_filename`) in the private `agreements` bucket. Either person can edit the terms. Only the partner can approve or deny. Delete stays with the author |
 | `cleaning_tasks` | Cleaning | Recurring. Delete is limited to the creator |
 | `inbox_messages` | Inbox | Notes between the two of you. Realtime. Sender and recipient can read. Insert requires `from_user_id = auth.uid()`. Only the recipient can archive, and that update cannot change who the note is for. Indexes on `from_user_id` and `to_user_id` |
 | `shopping_items` | Shopping | Realtime. Optional quantity and store. `category` is the grocery aisle (Produce through Pet, or Other), not the store |
@@ -144,7 +161,7 @@ New tables enable RLS. Any signed-in user can select, update, and delete. Insert
 | Cleaning | `/dashboard/cleaning` | Recurring chores |
 | Maintenance | `/dashboard/maintenance` | HVAC, detectors, oil changes, and similar. Frequencies: weekly, monthly, quarterly, semiannual, yearly, or a custom number of days. Marking done sets last done to today and recalculates next due. Optional assignee and notes. Overdue rows are highlighted |
 | Projects | `/dashboard/projects` | Status idea / planned / in progress / done, plus priority, optional target date, and notes |
-| Agreements | `/dashboard/agreements` | Household proposals |
+| Agreements | `/dashboard/agreements` | Cards show the title, short description, and a PDF badge when a file is attached. Opening one shows that text and an inline preview of the full terms. Open full screen and Download use a signed URL. Agreements saved before PDFs still show their text |
 | Documents | `/dashboard/documents` | Placeholder |
 | Contacts | `/dashboard/home-contacts` | Placeholder |
 | Inbox | Overview popup, `/dashboard/inbox` | Notes between the two accounts. Overview lists notes addressed to you, and after a successful send it says who it went to. The Inbox page has Inbox and Sent, and switches to Sent after a successful letter. Both update live, the same way the shopping list does. A failed send stays on the form and says so in plain language. Until `20261203_inbox_messages.sql` has been run, Notes says it is not set up yet |
