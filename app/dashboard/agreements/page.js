@@ -15,6 +15,16 @@ import {
   agreementUploadError,
   agreementWriteError,
 } from '@/lib/agreements'
+import {
+  agreementChangeBadges,
+  agreementHistorySetupMessage,
+  formatHistoryWhen,
+  historyActionLabel,
+  historyChangeLines,
+  latestChange,
+  needsApprovalAgain,
+  relativeChanged,
+} from '@/lib/agreementHistory'
 
 const supabase = createClient()
 
@@ -118,6 +128,9 @@ export default function AgreementsPage() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState(null)
   const [pdfReady, setPdfReady] = useState(true)
+  const [bytesReady, setBytesReady] = useState(false)
+  const [history, setHistory] = useState([])
+  const [historyReady, setHistoryReady] = useState(true)
   const [user, setUser] = useState(null)
   const [showForm, setShowForm] = useState(false)
   const [editing, setEditing] = useState(null)
@@ -140,10 +153,12 @@ export default function AgreementsPage() {
     let active = true
     async function load() {
       setLoading(true)
-      const [{ data, error }, { data: profileData }, columnProbe] = await Promise.all([
+      const [{ data, error }, { data: profileData }, columnProbe, bytesProbe, historyResult] = await Promise.all([
         supabase.from('agreements').select('*').order('created_at', { ascending: false }),
         supabase.from('profiles').select('id, display_name'),
         supabase.from('agreements').select('pdf_path').limit(1),
+        supabase.from('agreements').select('pdf_bytes').limit(1),
+        supabase.from('agreement_history').select('*').order('changed_at', { ascending: true }),
       ])
       if (!active) return
       if (error) {
@@ -155,6 +170,14 @@ export default function AgreementsPage() {
       }
       setProfiles(Object.fromEntries((profileData || []).map((profile) => [profile.id, profile.display_name])))
       setPdfReady(!isMissingColumn(columnProbe.error))
+      setBytesReady(!isMissingColumn(bytesProbe.error))
+      if (isMissingRelation(historyResult.error)) {
+        setHistoryReady(false)
+        setHistory([])
+      } else if (!historyResult.error) {
+        setHistoryReady(true)
+        setHistory(historyResult.data || [])
+      }
       setLoading(false)
     }
     load()
@@ -226,7 +249,7 @@ export default function AgreementsPage() {
     await supabase.storage.from(AGREEMENTS_BUCKET).remove([pdfPath])
   }
 
-  function finishSave(row) {
+  async function finishSave(row) {
     setAgreements((prev) => {
       const index = prev.findIndex((item) => item.id === row.id)
       if (index === -1) return [row, ...prev]
@@ -235,6 +258,23 @@ export default function AgreementsPage() {
       return next
     })
     closeForm()
+    await refreshHistory()
+  }
+
+  async function refreshHistory() {
+    const { data, error } = await supabase
+      .from('agreement_history')
+      .select('*')
+      .order('changed_at', { ascending: true })
+    if (isMissingRelation(error)) {
+      setHistoryReady(false)
+      setHistory([])
+      return
+    }
+    if (!error) {
+      setHistoryReady(true)
+      setHistory(data || [])
+    }
   }
 
   async function saveCreate(title, content) {
@@ -256,6 +296,7 @@ export default function AgreementsPage() {
       uploadedPath = uploaded.pdfPath
       payload.pdf_path = uploaded.pdfPath
       payload.pdf_filename = uploaded.pdfFilename
+      if (bytesReady) payload.pdf_bytes = file.size
     }
 
     const { data, error } = await supabase.from('agreements').insert(payload).select().single()
@@ -284,15 +325,21 @@ export default function AgreementsPage() {
       nextName = uploaded.pdfFilename
     }
 
+    const changes = {
+      title,
+      content,
+      pdf_path: nextPath,
+      pdf_filename: nextName,
+      updated_at: new Date().toISOString(),
+    }
+    // A new file replaces the current one. The previous file is deleted after
+    // the row saves. History records the old and new names, not a second copy.
+    if (bytesReady && file) changes.pdf_bytes = file.size
+    if (bytesReady && !file && !nextPath) changes.pdf_bytes = null
+
     const { data, error } = await supabase
       .from('agreements')
-      .update({
-        title,
-        content,
-        pdf_path: nextPath,
-        pdf_filename: nextName,
-        updated_at: new Date().toISOString(),
-      })
+      .update(changes)
       .eq('id', editing.id)
       .select()
 
@@ -355,6 +402,7 @@ export default function AgreementsPage() {
       return
     }
     setAgreements((prev) => prev.map((item) => (item.id === id ? data : item)))
+    await refreshHistory()
   }
 
   async function handleDelete(agreement) {
@@ -372,6 +420,7 @@ export default function AgreementsPage() {
     setAgreements((prev) => prev.filter((item) => item.id !== agreement.id))
     if (openId === agreement.id) setOpenId(null)
     if (editing?.id === agreement.id) closeForm()
+    await refreshHistory()
   }
 
   const counts = {
@@ -443,7 +492,7 @@ export default function AgreementsPage() {
                 onChange={onPickFile}
                 className="block w-full text-[13px] text-[#6C6C70] file:mr-3 file:py-2 file:px-3 file:rounded-xl file:border-0 file:bg-[#EBF5FF] file:text-[#007AFF] file:text-[13px] file:font-semibold"
               />
-              <p className="text-[12px] text-[#AEAEB2] mt-1.5">Optional. PDF only, up to 20 MB.</p>
+              <p className="text-[12px] text-[#AEAEB2] mt-1.5">Optional. PDF only, up to 20 MB. Replacing a file removes the previous one. The name and size stay in the history.</p>
               {file && (
                 <p className="text-[13px] text-[#1C1C1E] mt-2">Selected: {file.name}</p>
               )}
@@ -490,6 +539,12 @@ export default function AgreementsPage() {
         </p>
       )}
 
+      {!loading && !missing && !historyReady && (
+        <p className="text-[14px] text-[#1C1C1E] bg-[#FFF4E5] px-4 py-3 rounded-xl mb-5">
+          {agreementHistorySetupMessage()}
+        </p>
+      )}
+
       {loading ? (
         <LoadingSpinner />
       ) : missing ? (
@@ -499,6 +554,7 @@ export default function AgreementsPage() {
       ) : openAgreement ? (
         <AgreementDetail
           agreement={openAgreement}
+          history={history.filter((row) => row.agreement_id === openAgreement.id)}
           user={user}
           profiles={profiles}
           onBack={() => setOpenId(null)}
@@ -537,6 +593,7 @@ export default function AgreementsPage() {
                 <AgreementCard
                   key={agreement.id}
                   agreement={agreement}
+                  history={history.filter((row) => row.agreement_id === agreement.id)}
                   user={user}
                   profiles={profiles}
                   onOpen={() => setOpenId(agreement.id)}
@@ -558,10 +615,13 @@ function personName(id, user, profiles) {
   return profiles[id] || 'partner'
 }
 
-function AgreementCard({ agreement, user, profiles, onOpen, onDelete, onRespond }) {
+function AgreementCard({ agreement, history: rows, user, profiles, onOpen, onDelete, onRespond }) {
   const isOwn = user?.id === agreement.created_by
   const isPending = agreement.status === 'pending'
   const status = STATUS[agreement.status] ?? STATUS.pending
+  const badges = agreementChangeBadges(rows)
+  const latest = latestChange(rows)
+  const reopened = needsApprovalAgain(agreement, rows)
 
   return (
     <div className="bg-white rounded-2xl p-6 card">
@@ -575,8 +635,19 @@ function AgreementCard({ agreement, user, profiles, onOpen, onDelete, onRespond 
             {agreement.pdf_path && (
               <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#EBF5FF] text-[#007AFF]">PDF</span>
             )}
+            {badges.map((badge) => (
+              <span key={badge} className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#FFF4E5] text-[#E6860A]">{badge}</span>
+            ))}
           </div>
           <p className="text-[14px] text-[#6C6C70] leading-relaxed whitespace-pre-wrap">{agreement.content}</p>
+          {latest && (
+            <p className="mt-2 text-[13px] text-[#6C6C70]">
+              Last changed {relativeChanged(latest.changed_at)} by {personName(latest.changed_by, user, profiles)}
+            </p>
+          )}
+          {reopened && (
+            <p className="mt-2 text-[13px] text-[#1C1C1E]">Changed after it was approved, so it needs approval again.</p>
+          )}
           <div className="mt-3 flex items-center gap-3 flex-wrap text-[12px] text-[#AEAEB2]">
             <span>by {personName(agreement.created_by, user, profiles)}</span>
             <span>·</span>
@@ -611,10 +682,13 @@ function AgreementCard({ agreement, user, profiles, onOpen, onDelete, onRespond 
   )
 }
 
-function AgreementDetail({ agreement, user, profiles, onBack, onEdit, onDelete, onRespond }) {
+function AgreementDetail({ agreement, history: rows, user, profiles, onBack, onEdit, onDelete, onRespond }) {
   const isOwn = user?.id === agreement.created_by
   const isPending = agreement.status === 'pending'
   const status = STATUS[agreement.status] ?? STATUS.pending
+  const badges = agreementChangeBadges(rows)
+  const latest = latestChange(rows)
+  const reopened = needsApprovalAgain(agreement, rows)
 
   return (
     <div className="bg-white rounded-2xl p-6 card">
@@ -631,8 +705,21 @@ function AgreementDetail({ agreement, user, profiles, onBack, onEdit, onDelete, 
             {agreement.pdf_path && (
               <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#EBF5FF] text-[#007AFF]">PDF</span>
             )}
+            {badges.map((badge) => (
+              <span key={badge} className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#FFF4E5] text-[#E6860A]">{badge}</span>
+            ))}
           </div>
           <p className="text-[14px] text-[#6C6C70] leading-relaxed whitespace-pre-wrap">{agreement.content}</p>
+          {latest && (
+            <p className="mt-2 text-[13px] text-[#6C6C70]">
+              Last changed {relativeChanged(latest.changed_at)} by {personName(latest.changed_by, user, profiles)}
+            </p>
+          )}
+          {reopened && (
+            <p className="mt-3 text-[13px] text-[#1C1C1E] bg-[#FFF4E5] px-3 py-2 rounded-xl">
+              Changed after it was approved, so it needs approval again.
+            </p>
+          )}
           <div className="mt-3 flex items-center gap-3 flex-wrap text-[12px] text-[#AEAEB2]">
             <span>by {personName(agreement.created_by, user, profiles)}</span>
             <span>·</span>
@@ -675,7 +762,44 @@ function AgreementDetail({ agreement, user, profiles, onBack, onEdit, onDelete, 
         </p>
       )}
 
+      <HistoryTimeline rows={rows} user={user} profiles={profiles} />
+
       <DecisionRow agreement={agreement} isOwn={isOwn} isPending={isPending} onRespond={onRespond} />
+    </div>
+  )
+}
+
+function HistoryTimeline({ rows, user, profiles }) {
+  const ordered = [...rows].sort((a, b) => String(b.changed_at).localeCompare(String(a.changed_at)))
+
+  return (
+    <div className="mt-5 pt-5 border-t border-[#F2F2F7]">
+      <p className="text-[12px] font-semibold text-[#6C6C70] uppercase tracking-wider mb-3">History</p>
+      {ordered.length === 0 ? (
+        <p className="text-[14px] text-[#AEAEB2]">No changes recorded yet.</p>
+      ) : (
+        <ol className="space-y-4">
+          {ordered.map((row) => (
+            <li key={row.id}>
+              <p className="text-[14px] font-semibold text-[#1C1C1E]">{historyActionLabel(row.action)}</p>
+              <p className="text-[12px] text-[#AEAEB2] mt-0.5">
+                {formatHistoryWhen(row.changed_at)} · {personName(row.changed_by, user, profiles)}
+              </p>
+              {historyChangeLines(row).map((line) => (
+                <div key={`${row.id}-${line.label}`} className="mt-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#AEAEB2]">{line.label}</p>
+                  {line.before ? (
+                    <p className="text-[13px] text-[#6C6C70] whitespace-pre-wrap">Before: {line.before}</p>
+                  ) : null}
+                  {line.after ? (
+                    <p className="text-[13px] text-[#1C1C1E] whitespace-pre-wrap">After: {line.after}</p>
+                  ) : null}
+                </div>
+              ))}
+            </li>
+          ))}
+        </ol>
+      )}
     </div>
   )
 }
