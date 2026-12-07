@@ -665,6 +665,7 @@ alter table public.profiles add column if not exists avatar_url text;
 -- Shared by every signed-in household member. Either person can check off,
 -- edit, and clear items, including ones the other person added.
 -- category is the grocery aisle. store stays the shop (Grocery, Costco, and so on).
+-- url is an optional product link. The app shows the item name, not the raw address.
 create table if not exists public.shopping_items (
   id uuid default gen_random_uuid() primary key,
   created_by uuid references auth.users(id) on delete cascade not null,
@@ -672,6 +673,7 @@ create table if not exists public.shopping_items (
   quantity text,
   store text,
   category text not null default 'Other',
+  url text,
   checked boolean not null default false,
   checked_at timestamptz,
   created_at timestamptz default now(),
@@ -689,7 +691,17 @@ create table if not exists public.shopping_items (
     'Household & Cleaning',
     'Pet',
     'Other'
-  ))
+  )),
+  constraint shopping_items_url_check check (
+    url is null
+    or (
+      char_length(url) between 1 and 2048
+      and url = btrim(url)
+      and url !~ '[[:cntrl:]]'
+      and url !~ '://[^/[:space:]]*@'
+      and url ~* '^https?://[^[:space:]]+$'
+    )
+  )
 );
 
 alter table public.shopping_items enable row level security;

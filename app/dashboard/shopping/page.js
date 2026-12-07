@@ -12,6 +12,12 @@ import {
   parseGroceryText,
   partitionNewGroceryItems,
 } from '@/lib/groceryCategories'
+import {
+  normalizeProductUrl,
+  productLinkDomain,
+  productUrlError,
+  splitItemLink,
+} from '@/lib/productLinks'
 import { LoadingSpinner, MissingTableNotice, QueryError } from '@/app/components/QueryState'
 
 const supabase = createClient()
@@ -21,6 +27,7 @@ const selectClass = 'w-full px-2.5 py-2 bg-[#F9F9FB] rounded-xl border border-[#
 
 const SUGGESTED_STORES = ['Grocery', 'Costco', 'Target', 'Pharmacy', 'Hardware']
 const CATEGORY_NOTICE = 'Aisles are not set up yet. In the Supabase SQL Editor, run supabase/migrations/20261129_shopping_categories.sql, then refresh. You can still add items.'
+const LINK_NOTICE = 'Product links are not set up yet. In the Supabase SQL Editor, run supabase/migrations/20261207_shopping_item_links.sql, then refresh. You can still add items.'
 
 function blankToNull(value) {
   const trimmed = (value || '').trim()
@@ -38,6 +45,28 @@ function upsertItem(prev, row) {
 
 function rowsSupportCategory(rows) {
   return rows.some((row) => Object.prototype.hasOwnProperty.call(row, 'category'))
+}
+
+function rowsSupportUrl(rows) {
+  return rows.some((row) => Object.prototype.hasOwnProperty.call(row, 'url'))
+}
+
+function missingColumnMessage(error) {
+  const text = columnText(error)
+  if (text.includes('category') && !text.includes('url')) return CATEGORY_NOTICE
+  return LINK_NOTICE
+}
+
+function shoppingWriteError(error) {
+  const text = `${error?.message || ''} ${error?.details || ''}`.toLowerCase()
+  if (text.includes('shopping_items_url_check')) {
+    return 'That link needs to start with http:// or https://.'
+  }
+  return error?.message || 'That could not be saved. Please try again.'
+}
+
+function columnText(error) {
+  return `${error?.message || ''} ${error?.details || ''} ${error?.hint || ''}`.toLowerCase()
 }
 
 function groupShopping(items, byCategory) {
@@ -207,16 +236,20 @@ export default function ShoppingPage() {
   const [user, setUser] = useState(null)
   const [live, setLive] = useState(false)
   const [showForm, setShowForm] = useState(false)
-  const [form, setForm] = useState({ name: '', quantity: '', store: '', category: 'Other' })
+  const [form, setForm] = useState({ name: '', quantity: '', store: '', category: 'Other', url: '' })
   const [categoryTouched, setCategoryTouched] = useState(false)
   const [saving, setSaving] = useState(false)
   const [formError, setFormError] = useState('')
   const [actionError, setActionError] = useState('')
   const [clearing, setClearing] = useState(false)
   const [editingId, setEditingId] = useState(null)
-  const [editForm, setEditForm] = useState({ name: '', quantity: '', store: '', category: 'Other' })
+  const [editForm, setEditForm] = useState({ name: '', quantity: '', store: '', category: 'Other', url: '' })
   const [categoriesReady, setCategoriesReady] = useState(true)
   const [categoryNotice, setCategoryNotice] = useState('')
+  const [linksReady, setLinksReady] = useState(true)
+  const [linkNotice, setLinkNotice] = useState('')
+  const [linkingId, setLinkingId] = useState(null)
+  const [linkDraft, setLinkDraft] = useState('')
   const [draft, setDraft] = useState('')
   const [preview, setPreview] = useState(null)
   const [batchError, setBatchError] = useState('')
@@ -257,6 +290,10 @@ export default function ShoppingPage() {
         if (rows.length && !rowsSupportCategory(rows)) {
           setCategoriesReady(false)
           setCategoryNotice(CATEGORY_NOTICE)
+        }
+        if (rows.length && !rowsSupportUrl(rows)) {
+          setLinksReady(false)
+          setLinkNotice(LINK_NOTICE)
         }
       }
       setLoading(false)
@@ -300,8 +337,9 @@ export default function ShoppingPage() {
     const used = items.map((item) => (item.store || '').trim()).filter(Boolean)
     return [...new Set([...SUGGESTED_STORES, ...used])]
   }, [items])
-  const suggestedCategory = categorizeGrocery(form.name)
-  const singleCategory = categoryTouched ? form.category : (form.name.trim() ? suggestedCategory : 'Other')
+  const namedDraft = splitItemLink(form.name, '').name
+  const suggestedCategory = categorizeGrocery(namedDraft)
+  const singleCategory = categoryTouched ? form.category : (namedDraft ? suggestedCategory : 'Other')
   const previewGroups = useMemo(() => (preview ? groupByCategory(preview) : []), [preview])
 
   function markCategoryMissing() {
@@ -309,8 +347,28 @@ export default function ShoppingPage() {
     setCategoryNotice(CATEGORY_NOTICE)
   }
 
+  function markLinksMissing() {
+    setLinksReady(false)
+    setLinkNotice(LINK_NOTICE)
+  }
+
+  function noteMissingColumn(error, flags) {
+    const text = columnText(error)
+    const mentionsUrl = text.includes('url')
+    const mentionsCategory = text.includes('category')
+    if (mentionsUrl) flags.url = false
+    if (mentionsCategory) flags.category = false
+    if (!mentionsUrl && !mentionsCategory) {
+      flags.url = false
+      flags.category = false
+    }
+    if (!flags.url) markLinksMissing()
+    if (!flags.category) markCategoryMissing()
+  }
+
   async function insertRows(rows) {
-    const payload = rows.map((row) => {
+    const flags = { category: categoriesReady, url: linksReady }
+    const build = () => rows.map((row) => {
       const base = {
         created_by: user.id,
         name: row.name.trim(),
@@ -318,49 +376,59 @@ export default function ShoppingPage() {
         store: blankToNull(row.store),
         checked: false,
       }
-      if (!categoriesReady) return base
-      return {
-        ...base,
-        category: normalizeCategory(row.category || categorizeGrocery(row.name)),
-      }
+      if (flags.category) base.category = normalizeCategory(row.category || categorizeGrocery(row.name))
+      if (flags.url) base.url = row.url || null
+      return base
     })
 
-    let result = await supabase.from('shopping_items').insert(payload).select()
-    if (result.error && isMissingColumn(result.error)) {
-      markCategoryMissing()
-      const legacy = payload.map((row) => {
-        const copy = { ...row }
-        delete copy.category
-        return copy
-      })
-      result = await supabase.from('shopping_items').insert(legacy).select()
+    let result = await supabase.from('shopping_items').insert(build()).select()
+    let droppedUrl = false
+    for (let attempt = 0; result.error && isMissingColumn(result.error) && attempt < 2; attempt += 1) {
+      if (flags.url) droppedUrl = true
+      noteMissingColumn(result.error, flags)
+      result = await supabase.from('shopping_items').insert(build()).select()
     }
-    return result
+    return { ...result, droppedUrl: droppedUrl && !flags.url }
   }
 
   async function handleAdd(event) {
     event.preventDefault()
     if (!user) return
-    const name = form.name.trim()
-    if (items.some((item) => !item.checked && groceryNameKey(item.name) === groceryNameKey(name))) {
-      setFormError(`${name} is already on the list.`)
+    const linkError = productUrlError(form.url)
+    if (linkError) {
+      setFormError(linkError)
+      return
+    }
+    const split = splitItemLink(form.name, form.url)
+    if (!split.name) {
+      setFormError('Add an item name or a product link.')
+      return
+    }
+    const duplicate = items.some((item) => (
+      !item.checked
+      && groceryNameKey(item.name) === groceryNameKey(split.name)
+      && !(item.url && split.url && item.url !== split.url)
+    ))
+    if (duplicate) {
+      setFormError(`${split.name} is already on the list.`)
       return
     }
     setSaving(true)
     setFormError('')
     const { data, error } = await insertRows([{
-      name,
+      name: split.name,
       quantity: form.quantity,
       store: form.store,
-      category: singleCategory,
+      category: categoryTouched ? singleCategory : categorizeGrocery(split.name),
+      url: split.url,
     }])
 
     if (error) {
       if (isMissingRelation(error)) setLoadError(error)
-      setFormError(error.message)
+      setFormError(shoppingWriteError(error))
     } else if (data?.[0]) {
       setItems((prev) => upsertItem(prev, data[0]))
-      setForm((current) => ({ ...current, name: '', quantity: '', category: 'Other' }))
+      setForm((current) => ({ ...current, name: '', quantity: '', category: 'Other', url: '' }))
       setCategoryTouched(false)
       nameRef.current?.focus()
     }
@@ -408,10 +476,10 @@ export default function ShoppingPage() {
       setAddingBatch(false)
       return
     }
-    const { data, error } = await insertRows(fresh)
+    const { data, error, droppedUrl } = await insertRows(fresh)
     if (error) {
       if (isMissingRelation(error)) setLoadError(error)
-      setBatchError(error.message)
+      setBatchError(shoppingWriteError(error))
     } else if (!data?.length) {
       setBatchError('Nothing was saved. Try again.')
     } else {
@@ -419,7 +487,9 @@ export default function ShoppingPage() {
       setDraft('')
       setPreview(null)
       speech.stop()
-      if (skipped.length) {
+      if (droppedUrl) {
+        setBatchNotice(LINK_NOTICE)
+      } else if (skipped.length) {
         const label = skipped.length === 1 ? skipped[0].name : `${skipped.length} items`
         setBatchNotice(`Added the new ones. Skipped ${label}, already on the list.`)
       }
@@ -475,49 +545,101 @@ export default function ShoppingPage() {
     setClearing(false)
   }
 
+  async function updateItem(id, patch) {
+    const flags = { category: true, url: true }
+    let nextPatch = { ...patch }
+    let result = await supabase
+      .from('shopping_items')
+      .update(nextPatch)
+      .eq('id', id)
+      .select()
+      .single()
+    if (result.error && isMissingColumn(result.error)) {
+      noteMissingColumn(result.error, flags)
+      if (!flags.category) delete nextPatch.category
+      if (!flags.url) delete nextPatch.url
+      if (!Object.keys(nextPatch).length) return result
+      result = await supabase
+        .from('shopping_items')
+        .update(nextPatch)
+        .eq('id', id)
+        .select()
+        .single()
+    }
+    return result
+  }
+
   function startEdit(item) {
+    setLinkingId(null)
     setEditingId(item.id)
     setEditForm({
       name: item.name,
       quantity: item.quantity || '',
       store: item.store || '',
       category: normalizeCategory(item.category || categorizeGrocery(item.name)),
+      url: item.url || '',
     })
   }
 
   async function saveEdit(item) {
-    const name = editForm.name.trim()
-    if (!name) return
+    const linkError = productUrlError(editForm.url)
+    if (linkError) {
+      setActionError(linkError)
+      return
+    }
+    const split = splitItemLink(editForm.name, editForm.url)
+    if (!split.name) return
     const patch = {
-      name,
+      name: split.name,
       quantity: blankToNull(editForm.quantity),
       store: blankToNull(editForm.store),
     }
     if (categoriesReady) patch.category = normalizeCategory(editForm.category)
+    if (linksReady) patch.url = split.url
     setActionError('')
-    let result = await supabase
-      .from('shopping_items')
-      .update(patch)
-      .eq('id', item.id)
-      .select()
-      .single()
-    if (result.error && isMissingColumn(result.error)) {
-      markCategoryMissing()
-      const legacy = { ...patch }
-      delete legacy.category
-      result = await supabase
-        .from('shopping_items')
-        .update(legacy)
-        .eq('id', item.id)
-        .select()
-        .single()
-    }
+    const result = await updateItem(item.id, patch)
     if (result.error) {
-      setActionError(result.error.message)
+      setActionError(isMissingColumn(result.error) ? missingColumnMessage(result.error) : shoppingWriteError(result.error))
       return
     }
     if (result.data) setItems((prev) => upsertItem(prev, result.data))
     setEditingId(null)
+  }
+
+  function startLink(item) {
+    setEditingId(null)
+    setLinkingId(item.id)
+    setLinkDraft(item.url || '')
+    setActionError('')
+  }
+
+  async function saveLink(item) {
+    const linkError = productUrlError(linkDraft)
+    if (linkError) {
+      setActionError(linkError)
+      return
+    }
+    await commitLink(item, normalizeProductUrl(linkDraft))
+  }
+
+  async function removeLink(item) {
+    await commitLink(item, null)
+  }
+
+  async function commitLink(item, url) {
+    if (!linksReady) {
+      markLinksMissing()
+      setActionError(LINK_NOTICE)
+      return
+    }
+    setActionError('')
+    const result = await updateItem(item.id, { url })
+    if (result.error) {
+      setActionError(isMissingColumn(result.error) ? missingColumnMessage(result.error) : shoppingWriteError(result.error))
+      return
+    }
+    if (result.data) setItems((prev) => upsertItem(prev, result.data))
+    setLinkingId(null)
   }
 
   async function updateCategory(item, category) {
@@ -597,7 +719,7 @@ export default function ShoppingPage() {
               Add several at once
             </label>
             <p className="text-[13px] text-[#6C6C70] mt-1 mb-4">
-              Type or dictate a list. Commas, new lines, and the word “and” separate items. On a phone, the keyboard microphone works in this box.
+              Type or dictate a list. Commas, new lines, and the word “and” separate items. Paste a product link on the same line as the item. The long address stays hidden. On a phone, the keyboard microphone works in this box.
             </p>
             <div className="relative">
               <textarea
@@ -659,7 +781,12 @@ export default function ShoppingPage() {
                   <div className="space-y-2">
                     {group.items.map((item) => (
                       <div key={item.key} className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                        <p className="flex-1 min-w-0 text-[14px] font-medium text-[#1C1C1E] break-words">{item.name}</p>
+                        <p className="flex-1 min-w-0 text-[14px] font-medium text-[#1C1C1E] break-words">
+                          {item.name}
+                          {item.url && (
+                            <span className="text-[12px] font-normal text-[#AEAEB2]"> · {productLinkDomain(item.url)}</span>
+                          )}
+                        </p>
                         <div className="flex items-center gap-2">
                           <CategorySelect
                             value={item.category}
@@ -707,18 +834,33 @@ export default function ShoppingPage() {
           <h3 className="text-[15px] font-semibold text-[#1C1C1E] mb-5">Add one item</h3>
           <form onSubmit={handleAdd} className="space-y-4">
             <div>
-              <label className="block text-[12px] font-semibold text-[#6C6C70] mb-1.5 uppercase tracking-wider">Item *</label>
+              <label className="block text-[12px] font-semibold text-[#6C6C70] mb-1.5 uppercase tracking-wider">Item</label>
               <input
                 ref={nameRef}
                 type="text"
                 value={form.name}
                 onChange={(event) => setForm({ ...form, name: event.target.value })}
-                required
                 placeholder="Milk, paper towels, pick up the mail…"
                 className={inputClass}
                 autoComplete="off"
               />
             </div>
+            {linksReady && (
+              <div>
+                <label htmlFor="item-link" className="block text-[12px] font-semibold text-[#6C6C70] mb-1.5 uppercase tracking-wider">Link</label>
+                <input
+                  id="item-link"
+                  type="text"
+                  inputMode="url"
+                  value={form.url}
+                  onChange={(event) => setForm({ ...form, url: event.target.value })}
+                  placeholder="Paste an Amazon link (optional)"
+                  className={inputClass}
+                  autoComplete="off"
+                />
+                <p className="text-[12px] text-[#AEAEB2] mt-1.5">Optional. The list shows the item name, not the long address.</p>
+              </div>
+            )}
             <div className="grid sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-[12px] font-semibold text-[#6C6C70] mb-1.5 uppercase tracking-wider">Quantity</label>
@@ -777,6 +919,10 @@ export default function ShoppingPage() {
         <p className="text-[13px] text-[#1C1C1E] bg-[#FFF4E5] px-3 py-2 rounded-lg mb-4">{categoryNotice}</p>
       )}
 
+      {linkNotice && (
+        <p className="text-[13px] text-[#1C1C1E] bg-[#FFF4E5] px-3 py-2 rounded-lg mb-4">{linkNotice}</p>
+      )}
+
       {actionError && (
         <p className="text-[13px] text-[#FF3B30] bg-[#FFF0EF] px-3 py-2 rounded-lg mb-4">{actionError}</p>
       )}
@@ -819,6 +965,14 @@ export default function ShoppingPage() {
                     onCancelEdit={() => setEditingId(null)}
                     onSaveEdit={() => saveEdit(item)}
                     onCategory={(category) => updateCategory(item, category)}
+                    linksReady={linksReady}
+                    linking={linkingId === item.id}
+                    linkDraft={linkDraft}
+                    onLinkDraft={setLinkDraft}
+                    onStartLink={() => startLink(item)}
+                    onCancelLink={() => setLinkingId(null)}
+                    onSaveLink={() => saveLink(item)}
+                    onRemoveLink={() => removeLink(item)}
                   />
                 ))}
               </div>
@@ -844,6 +998,14 @@ export default function ShoppingPage() {
                     onCancelEdit={() => setEditingId(null)}
                     onSaveEdit={() => saveEdit(item)}
                     onCategory={(category) => updateCategory(item, category)}
+                    linksReady={linksReady}
+                    linking={linkingId === item.id}
+                    linkDraft={linkDraft}
+                    onLinkDraft={setLinkDraft}
+                    onStartLink={() => startLink(item)}
+                    onCancelLink={() => setLinkingId(null)}
+                    onSaveLink={() => saveLink(item)}
+                    onRemoveLink={() => removeLink(item)}
                   />
                 ))}
               </div>
@@ -860,13 +1022,21 @@ function ShoppingRow({
   editing,
   editForm,
   categoriesReady,
+  linksReady,
+  linking,
+  linkDraft,
   showStore,
   onEditForm,
+  onLinkDraft,
   onToggle,
   onDelete,
   onStartEdit,
   onCancelEdit,
   onSaveEdit,
+  onStartLink,
+  onCancelLink,
+  onSaveLink,
+  onRemoveLink,
   onCategory,
 }) {
   const detail = showStore && item.store ? item.store : ''
@@ -919,6 +1089,16 @@ function ShoppingRow({
               aria-label="Store"
             />
           </div>
+          {linksReady && (
+            <input
+              value={editForm.url}
+              onChange={(event) => onEditForm({ ...editForm, url: event.target.value })}
+              placeholder="Paste a product link"
+              inputMode="url"
+              className={inputClass}
+              aria-label={`Link for ${item.name}`}
+            />
+          )}
           {categoriesReady && (
             <CategorySelect
               value={editForm.category}
@@ -926,20 +1106,58 @@ function ShoppingRow({
               label="Aisle"
             />
           )}
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
             <button type="submit" className="px-3 py-2 text-[13px] font-semibold text-white bg-[#007AFF] rounded-xl">Save</button>
+            {linksReady && editForm.url && (
+              <button
+                type="button"
+                onClick={() => onEditForm({ ...editForm, url: '' })}
+                className="px-3 py-2 text-[13px] font-medium text-[#FF3B30] rounded-xl hover:bg-[#FFF0EF]"
+              >
+                Remove link
+              </button>
+            )}
             <button type="button" onClick={onCancelEdit} className="px-3 py-2 text-[13px] font-medium text-[#6C6C70] rounded-xl hover:bg-[#F2F2F7]">Cancel</button>
           </div>
         </form>
       ) : (
         <div className="flex-1 min-w-0 flex flex-col gap-2 sm:flex-row sm:items-center">
           <div className="flex-1 min-w-0">
-            <p className={`text-[14px] font-medium text-[#1C1C1E] break-words ${item.checked ? 'line-through' : ''}`}>
-              {item.name}
-              {item.quantity && <span className="text-[#6C6C70] font-normal"> · {item.quantity}</span>}
-            </p>
+            <ItemTitle item={item} />
             {detail && (
               <p className="text-[12px] text-[#AEAEB2] mt-0.5">{detail}</p>
+            )}
+            {linking && linksReady && (
+              <form
+                className="mt-2 space-y-2"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  onSaveLink()
+                }}
+              >
+                <input
+                  value={linkDraft}
+                  onChange={(event) => onLinkDraft(event.target.value)}
+                  placeholder="Paste a product link"
+                  inputMode="url"
+                  autoFocus
+                  className={inputClass}
+                  aria-label={`Link for ${item.name}`}
+                />
+                <div className="flex flex-wrap items-center gap-1">
+                  <button type="submit" className="px-3 py-2 text-[13px] font-semibold text-white bg-[#007AFF] rounded-xl">Save link</button>
+                  {item.url && (
+                    <button
+                      type="button"
+                      onClick={onRemoveLink}
+                      className="px-3 py-2 text-[13px] font-medium text-[#FF3B30] rounded-xl hover:bg-[#FFF0EF]"
+                    >
+                      Remove link
+                    </button>
+                  )}
+                  <button type="button" onClick={onCancelLink} className="px-3 py-2 text-[13px] font-medium text-[#6C6C70] rounded-xl hover:bg-[#F2F2F7]">Cancel</button>
+                </div>
+              </form>
             )}
           </div>
           {categoriesReady && (
@@ -955,6 +1173,20 @@ function ShoppingRow({
 
       {!editing && (
         <div className="flex items-center shrink-0">
+          {linksReady && (
+            <button
+              type="button"
+              onClick={onStartLink}
+              aria-label={item.url ? `Edit link for ${item.name}` : `Add link to ${item.name}`}
+              className={`p-1.5 rounded-lg transition-all ${
+                item.url
+                  ? 'text-[#007AFF] hover:bg-[#EBF5FF]'
+                  : 'text-[#C7C7CC] hover:text-[#007AFF] hover:bg-[#EBF5FF]'
+              }`}
+            >
+              <LinkIcon />
+            </button>
+          )}
           <button
             type="button"
             onClick={onStartEdit}
@@ -978,5 +1210,52 @@ function ShoppingRow({
         </div>
       )}
     </div>
+  )
+}
+
+function ItemTitle({ item }) {
+  const href = item.url ? normalizeProductUrl(item.url) : null
+  const domain = href ? productLinkDomain(href) : ''
+  const nameClass = item.checked ? 'line-through' : ''
+  return (
+    <p className="text-[14px] font-medium text-[#1C1C1E] break-words">
+      {href ? (
+        <a
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={`${item.name} on ${domain}`}
+          onClick={(event) => event.stopPropagation()}
+          className="inline-flex max-w-full flex-wrap items-center gap-x-1 gap-y-0.5 text-[#007AFF]"
+        >
+          <span className={`hover:underline ${nameClass}`}>{item.name}</span>
+          <ExternalLinkIcon />
+          {domain && <span className="text-[11px] font-normal text-[#6C6C70]">{domain}</span>}
+        </a>
+      ) : (
+        <span className={nameClass}>{item.name}</span>
+      )}
+      {item.quantity && <span className="text-[#6C6C70] font-normal"> · {item.quantity}</span>}
+    </p>
+  )
+}
+
+function ExternalLinkIcon() {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.75" className="w-3.5 h-3.5 shrink-0" aria-hidden="true">
+      <path d="M8 5H5.5A1.5 1.5 0 0 0 4 6.5v8A1.5 1.5 0 0 0 5.5 16h8a1.5 1.5 0 0 0 1.5-1.5V12" strokeLinecap="round" />
+      <path d="M11 4h5v5" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M16 4 9.5 10.5" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+function LinkIcon() {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.75" className="w-3.5 h-3.5" aria-hidden="true">
+      <path d="M8.4 11.6 11.6 8.4" strokeLinecap="round" />
+      <path d="M9.1 6.3 10.3 5.1a2.9 2.9 0 0 1 4.1 4.1l-1.2 1.2" strokeLinecap="round" />
+      <path d="M10.9 13.7 9.7 14.9a2.9 2.9 0 0 1-4.1-4.1l1.2-1.2" strokeLinecap="round" />
+    </svg>
   )
 }
