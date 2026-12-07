@@ -38,6 +38,7 @@ Migrations Zac runs by hand, in order, if they are not already applied:
 5. `supabase/migrations/20261203_inbox_messages.sql` — notes table, its four policies, grants, indexes, and realtime. The live database already has the table. Running this file again does not delete notes
 6. `supabase/migrations/20261206_agreement_pdfs.sql` — `pdf_path` and `pdf_filename` on `agreements`, the private `agreements` storage bucket, and storage policies. Running this file again does not delete agreements or PDFs
 7. `supabase/migrations/20261206_agreement_terms_history.sql` — append-only `agreement_history`, `pdf_bytes`, and the trigger that records every change. Run this after step 6. Running it again does not delete agreements, files, or history
+8. `supabase/migrations/20261207_shopping_item_links.sql` — optional product link on each shopping item. Run this after the shopping table exists. Running it again does not change items you already saved
 
 Account migration:
 
@@ -130,6 +131,20 @@ Run this after the PDF migration. It was applied to the live project on December
 8. Confirm editing an approved agreement sets it back to pending. The author still cannot approve their own.
 9. Refresh Agreements. Until this SQL has been run, agreements still open, and the page says change history is not set up yet.
 
+Shopping link migration:
+
+`supabase/migrations/20261207_shopping_item_links.sql`
+
+It was applied to the live project on December 7, 2026. Running it again does not change names, aisles, or a link already saved.
+
+1. Open the Supabase project that backs the Vercel app.
+2. Go to SQL Editor and start a new query.
+3. Paste the entire file `supabase/migrations/20261207_shopping_item_links.sql`.
+4. Run it once. It is safe to run again.
+5. Confirm `shopping_items` has `url`. Existing rows keep a null link until someone adds one.
+6. Confirm the check is `shopping_items_url_check`. A link must be http or https. An empty link is null.
+7. Refresh Shopping. An item with a link shows the name and the site, such as amazon.com, and opens in a new tab. The long address stays hidden. Until this SQL has been run, the list still adds, checks, and clears items, and the page says product links are not set up yet.
+
 Current migration for the household tabs:
 
 `supabase/migrations/20261117_new_tabs.sql`
@@ -156,7 +171,7 @@ Zac runs it by hand:
 | `agreement_history` | Agreements | Append-only log written by a trigger: created, edited, pdf added, replaced, or removed, approved, denied, deleted. Signed-in users can read it. They cannot update or delete it. No foreign key, so deleting an agreement keeps the log and the title in `details` |
 | `cleaning_tasks` | Cleaning | Recurring. Delete is limited to the creator |
 | `inbox_messages` | Inbox | Notes between the two of you. Realtime. Sender and recipient can read. Insert requires `from_user_id = auth.uid()`. Only the recipient can archive, and that update cannot change who the note is for. Indexes on `from_user_id` and `to_user_id` |
-| `shopping_items` | Shopping | Realtime. Optional quantity and store. `category` is the grocery aisle (Produce through Pet, or Other), not the store |
+| `shopping_items` | Shopping | Realtime. Optional quantity, store, and product link (`url`). `category` is the grocery aisle (Produce through Pet, or Other), not the store. `url` is null or an http(s) address (`shopping_items_url_check`). The page shows the item name and the site, not the long address |
 | `meals` | Meals | One row per date and slot. Ingredients are jsonb |
 | `maintenance_tasks` | Maintenance | Separate from cleaning. `next_due` is stored |
 | `house_projects` | Projects | Backlog, not a today list |
@@ -173,7 +188,7 @@ New tables enable RLS. Any signed-in user can select, update, and delete. Insert
 | Overview | `/dashboard` | Greeting, week events, month net, cleaning overdue, proposals. Also tonight's dinner, unchecked shopping count, and maintenance that is overdue or due within 14 days. Opening Overview syncs Google unless that already happened in the last minute, then labels upcoming events with their calendar color |
 | Calendar | `/dashboard/calendar` | Google Calendar-style month, week, day, and schedule views. Defaults to month and remembers the last view on this browser. Home-only events still work with no Google setup. After a person connects, they choose calendars and events sync both ways |
 | Meals | `/dashboard/meals` | Monday–Sunday. Dinner is always shown. Breakfast and lunch are optional. A meal can send its ingredients to the shopping list. Those ingredients get an aisle, and an unchecked item with the same name is not added again |
-| Shopping | `/dashboard/shopping` | Shared list with Realtime, check off, edit, clear checked. Add one item, or paste and dictate many. Unchecked items are grouped by aisle in store-walk order. The aisle can be changed on the preview and on each item |
+| Shopping | `/dashboard/shopping` | Shared list with Realtime, check off, edit, clear checked. Add one item, or paste and dictate many. Unchecked items are grouped by aisle in store-walk order. The aisle can be changed on the preview and on each item. A product link can be pasted on the add form, on the edit form, or with the link button. The item name opens it in a new tab, with a small external-link icon and the site name. Clicking the name does not check the item off. Removing the link clears it |
 | Date nights | `/dashboard/date-nights` | Ideas with category and cost. Pick one at random. Mark done with a date |
 | Budget | `/dashboard/budget` | Manual. Leave this alone until the finance work below is explicitly started |
 | Cleaning | `/dashboard/cleaning` | Recurring chores |
